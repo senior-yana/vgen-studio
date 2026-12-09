@@ -31,11 +31,83 @@ From a phone or another computer on the same network open the admin by the lapto
 `make up` and `make url` print it (`http://<ip>:5173`, or the stable `http://<name>.local:5173`).
 There is no login, so anyone on that network can use it.
 
+The host ports are set in `.env` (`ADMIN_HOST_PORT`, `API_HOST_PORT`, `STUDIO_HOST_PORT`,
+`POSTGRES_HOST_PORT`). 5173 is every Vite project's default: when another local project uses it,
+set `ADMIN_HOST_PORT` to a free port (e.g. 5280) and run `docker compose up -d admin`; `make url`
+prints the new addresses.
+
 Host ports are configurable in `.env` (`*_HOST_PORT`). No login: the API has an auth stub that
 treats every request as the system user (see [docs/architecture.md](architecture.md)).
 
 Until a track is added (Music screen, or `./seed` + `make seed`) videos render with a silent
 audio track and the admin shows a warning.
+
+## Render speed
+
+Rendering is CPU-bound: headless Chrome draws every frame (in Docker without a GPU) and x264
+encodes them. The settings (in `.env`, then `make restart s=worker-remotion`):
+
+- `WORKER_CONCURRENCY` (default 1): videos at the same time. A second video uses the CPU time one
+  video leaves idle (waits between frames, the encoder's serial parts).
+- `REMOTION_CONCURRENCY` (default 4): Chrome tabs per video. More tabs than physical cores do not
+  help.
+- `REMOTION_SHM_SIZE` (default `2gb`): `/dev/shm` for Chrome; about 2 GB per parallel video.
+- `RENDER_X264_PRESET` (empty = `slow`): x264 speed preset of the `social` quality; `high` keeps
+  `slower`. CRF stays 18 and the 20 Mbit/s cap stays, so the picture quality target is the same: a
+  faster preset reaches it with a less efficient encode, i.e. a slightly larger file (or, where the
+  bitrate cap is hit, a little more compression noise in fine detail and grain). The worker logs
+  the preset it uses at start.
+
+Measured on a MacBook Pro 2015 (i7-4870HQ, 4 cores / 8 threads, OrbStack with 12 GB), against an
+M1 Pro (Docker with 10 cores, 8 GB), the same projects:
+
+| Run                                                  | i7 2015           | M1 Pro |
+| ---------------------------------------------------- | ----------------- | ------ |
+| `preset-reel` (20 s), one at a time, `slow`          | 126 s             | 60 s   |
+| `photo-nest-zoomable` (7 photos), one at a time      | 37–54 s           | 25 s   |
+| `palette-grade` (7 s), one at a time                 | 23 s              | 10 s   |
+| 6 videos, one at a time (sum)                        | ~408 s            |        |
+| 6 videos, 2 at a time × 4 tabs                       | 328 s             |        |
+| 6 videos, 4 at a time × 2 tabs                       | 326 s             |        |
+| 6 videos, 4 at a time × 4 tabs                       | 363 s             |        |
+| reel + zoom, 2 at a time, `slow` / `medium` / `fast` | 174 / 147 / 143 s |        |
+
+Takeaways: `REMOTION_CONCURRENCY` 6 or 8 was no faster than 4 for one video; two videos at once
+were ~20 % faster per batch, four were not (CPU-bound, more memory); `medium` cut another 16 %
+(the zoom gallery 33 %) for files ~3 % larger, `fast` added little. The first render after a
+worker restart is slower (cold caches).
+
+### Moving the data to another machine
+
+Everything the owner made lives in Docker volumes (`vgen_postgres-data`: presets, projects,
+renders, groups; `vgen_media`: uploads, music, outputs) and in git-ignored files (`.env`,
+`references/`, `seed/templates/palette-grade/`). Redis holds only queues. With the stack running on
+the old machine and nothing rendering:
+
+```bash
+mkdir -p ~/vgen-backup
+docker compose exec -T postgres pg_dump -U vgen -d vgen -Fc > ~/vgen-backup/vgen.dump
+docker run --rm -v vgen_media:/data -v ~/vgen-backup:/backup alpine tar cf /backup/media.tar -C /data .
+tar cf ~/vgen-backup/local-files.tar references seed/templates/palette-grade
+```
+
+On the new machine (repository cloned, `make up` done once, its own `.env` kept: the database
+password is already in its volume):
+
+```bash
+tar xf ~/vgen-backup/local-files.tar
+docker compose stop api worker-remotion worker-fake admin studio
+docker compose exec -T postgres dropdb -U vgen --force vgen
+docker compose exec -T postgres createdb -U vgen vgen
+docker compose exec -T postgres pg_restore -U vgen -d vgen --no-owner < ~/vgen-backup/vgen.dump
+docker run --rm -v vgen_media:/data -v ~/vgen-backup:/backup alpine \
+  sh -c 'rm -rf /data/* && tar xf /backup/media.tar -C /data'
+make up
+```
+
+Over SSH the same steps can stream without files (`pg_dump … | ssh host 'docker compose exec -T
+postgres pg_restore …'`, `tar cf - … | ssh host 'docker run -i … tar xf -'`). Not moved: the quick
+flow's browser drafts and the folder picked for bulk downloads.
 
 ## Commands
 
